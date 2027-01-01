@@ -14,14 +14,25 @@ python3 - "$MODL_PATH" <<'PY'
 import io
 import sys
 import zipfile
+from xml.etree import ElementTree
 
 modl_path = sys.argv[1]
 with zipfile.ZipFile(modl_path) as z:
     if "module.xml" not in z.namelist():
         print("module.xml not found")
         sys.exit(2)
-    module_xml = z.read("module.xml").decode("utf-8", errors="replace")
-    print("module.xml ok")
+    descriptor = ElementTree.fromstring(z.read("module.xml"))
+    jars = sorted(name for name in z.namelist() if name.endswith(".jar"))
+    if jars != sorted(entry.text for entry in descriptor.iter("jar")):
+        sys.exit("Sparkplug archive and module.xml must list the same JARs")
+    if any(name.startswith(("logback-", "slf4j-")) for name in jars):
+        sys.exit("Ignition supplies logging. Remove logging JARs from the module.")
+    for library, minimum in (("jackson-core", (2, 18, 13)), ("jackson-databind", (2, 18, 13)),
+                             ("jackson-annotations", (2, 18, 13)), ("commons-lang3", (3, 18, 0))):
+        versions = [name[len(library) + 1:-4] for name in jars if name.startswith(library + "-")]
+        if len(versions) != 1 or tuple(map(int, versions[0].split("."))) < minimum:
+            sys.exit(f"Expected one patched {library} JAR, found {versions}")
+    print("Sparkplug module dependencies verified")
     jar_name = None
     for name in z.namelist():
         if name.startswith("mqtt-sparkplug-gateway") and name.endswith(".jar"):
@@ -36,4 +47,4 @@ with zipfile.ZipFile(modl_path) as z:
             print("sparkplug-config.js missing in gateway jar")
             sys.exit(4)
     print("sparkplug-config.js found in gateway jar")
-PY "$MODL_PATH"
+PY

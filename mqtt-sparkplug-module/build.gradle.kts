@@ -1,5 +1,5 @@
 plugins {
-    id("io.ia.sdk.modl") version "0.3.0"
+    id("io.ia.sdk.modl")
 }
 
 

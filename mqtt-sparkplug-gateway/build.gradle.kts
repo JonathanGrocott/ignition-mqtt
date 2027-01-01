@@ -20,13 +20,17 @@ dependencies {
     implementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
     modlImplementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
 
-    // SparkplugB payloads (Tahu)
-    implementation("org.eclipse.tahu:tahu-core:1.0.14")
-    modlImplementation("org.eclipse.tahu:tahu-core:1.0.14")
-    implementation("com.fasterxml.jackson.core:jackson-annotations:2.15.2")
-    modlImplementation("com.fasterxml.jackson.core:jackson-annotations:2.15.2")
+    // Resolve the same libraries for compilation and the module staging task.
+    // Ignition supplies logging. Keep the logging backend out of the archive.
+    for (target in listOf("implementation", modlImplementation.name)) {
+        add(target, "org.eclipse.tahu:tahu-core:1.0.14") {
+            exclude(group = "ch.qos.logback")
+            exclude(group = "org.slf4j")
+        }
+        add(target, "com.fasterxml.jackson.core:jackson-databind:2.18.13")
+        add(target, "org.apache.commons:commons-lang3:3.18.0")
+    }
 
-    compileOnly("ch.qos.logback:logback-classic:1.2.13")
     compileOnly("org.slf4j:slf4j-api:1.7.36")
     compileOnly("com.google.code.gson:gson:2.10.1")
 }

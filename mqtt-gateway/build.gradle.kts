@@ -23,13 +23,13 @@ dependencies {
     modlImplementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
     
     // Logging (provided by Ignition)
-    compileOnly("ch.qos.logback:logback-classic:1.2.13")
     compileOnly("org.slf4j:slf4j-api:1.7.36")
     
     // Gson for JSON (provided by Ignition)
     compileOnly("com.google.code.gson:gson:2.10.1")
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
     testImplementation("com.inductiveautomation.ignitionsdk:ignition-common:8.3.0")
 }
 

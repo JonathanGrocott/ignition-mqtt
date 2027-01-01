@@ -12,30 +12,31 @@ jobs:
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Set up JDK 17
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
       with:
         java-version: '17'
         distribution: 'temurin'
     
     - name: Setup Gradle
-      uses: gradle/gradle-build-action@v3
-      with:
-        gradle-version: wrapper
+      uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
     
     - name: Make gradlew executable
       run: chmod +x ./gradlew
     
     - name: Build modules
-      run: ./gradlew clean :mqtt-uns-module:build :mqtt-sparkplug-module:build
+      run: ./gradlew clean test :mqtt-uns-module:build :mqtt-sparkplug-module:build
+
+    - name: Verify Sparkplug module dependencies
+      run: ./scripts/verify-sparkplug-modl.sh
 
     - name: Sign modules
       run: ./scripts/sign-modules.sh both
     
     - name: Upload UNS module artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: mqtt-uns-publisher-module
         path: |
@@ -44,7 +45,7 @@ jobs:
         retention-days: 30
 
     - name: Upload SparkplugB module artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: mqtt-sparkplugb-publisher-module
         path: |
