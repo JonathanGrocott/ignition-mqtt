@@ -98,8 +98,8 @@ public class SparkplugGatewayHook extends AbstractGatewayModuleHook {
                 publishers.add(publisher);
                 SparkplugTagSubscriptionManager subscriptionManager =
                     new SparkplugTagSubscriptionManager(gatewayContext, publisher, publishConfig, sessionConfig);
-                subscriptionManager.start();
                 subscriptions.add(subscriptionManager);
+                subscriptionManager.start();
             } catch (Exception e) {
                 logger.error("Failed to start Sparkplug publish config", e);
             }
@@ -107,7 +107,7 @@ public class SparkplugGatewayHook extends AbstractGatewayModuleHook {
     }
 
     @Override
-    public void shutdown() {
+    public synchronized void shutdown() {
         logger.info("Shutting down {} module", SparkplugModuleConstants.MODULE_NAME);
         stopPublishing();
     }

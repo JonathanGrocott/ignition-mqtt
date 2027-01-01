@@ -13,6 +13,8 @@ import com.inductiveautomation.ignition.common.tags.model.TagProvider;
 import com.inductiveautomation.ignition.common.tags.model.event.TagChangeEvent;
 import com.inductiveautomation.ignition.common.tags.model.event.TagChangeListener;
 import com.inductiveautomation.ignition.common.tags.paths.parser.TagPathParser;
+import com.inductiveautomation.ignition.examples.mqtt.common.MappingDiscovery;
+import com.inductiveautomation.ignition.examples.mqtt.common.model.TopicMapping;
 import com.inductiveautomation.ignition.examples.mqtt.common.model.TagPublishConfig;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 import com.inductiveautomation.ignition.gateway.tags.model.GatewayTagManager;
@@ -52,9 +54,8 @@ public class TagSubscriptionManager {
     // Tag change listener for event-driven subscriptions
     private final MqttTagChangeListener tagChangeListener = new MqttTagChangeListener();
     
-    // Track subscription futures for cleanup
-    private final List<CompletableFuture<Void>> subscriptionFutures = new ArrayList<>();
-    
+    private volatile MappingDiscovery<TopicMapping> discovery;
+
     /**
      * Creates a new tag subscription manager
      * 
@@ -94,61 +95,42 @@ public class TagSubscriptionManager {
             logger.info("Loaded {} topic mappings", config.getTopicMappings().size());
         }
         
-        // Discover tags to monitor
-        List<TagPath> tags = discoverTags();
-        
-        if (tags.isEmpty()) {
-            logger.warn("No tags found to monitor. Check your configuration.");
-            return;
-        }
-        
-        monitoredTags.addAll(tags);
-        logger.info("Discovered {} tags to monitor", monitoredTags.size());
-
-        loadTagProperties(tags, buildCombinedPayloadFields(config));
-        
-        // Subscribe to tag changes
-        subscribeToTags();
+        discovery = new MappingDiscovery<>(
+            config.getTopicMappings().stream().filter(TopicMapping::isEnabled).toList(),
+            this::subscribeMapping, () -> {});
+        discovery.start();
     }
-    
-    /**
-     * Subscribes to tag changes using the event-driven API
-     */
-    private void subscribeToTags() {
-        if (monitoredTags.isEmpty()) {
-            logger.warn("No tags to subscribe to");
-            return;
-        }
-        
+
+    public int getPendingMappingCount() {
+        MappingDiscovery<TopicMapping> current = discovery;
+        return current == null ? 0 : current.remaining();
+    }
+
+    private boolean subscribeMapping(TopicMapping mapping) {
         try {
-            GatewayTagManager tagManager = gatewayContext.getTagManager();
-            
-            // Create a list of listeners (one per tag)
-            List<TagChangeListener> listeners = new ArrayList<>();
-            for (int i = 0; i < monitoredTags.size(); i++) {
-                listeners.add(tagChangeListener);
-            }
-            
-            // Subscribe to all tags at once
-            logger.info("Subscribing to {} tags using event-driven API", monitoredTags.size());
-            CompletableFuture<Void> subscriptionFuture = tagManager.subscribeAsync(monitoredTags, listeners);
-            subscriptionFutures.add(subscriptionFuture);
-            
-            // Wait for subscription to complete
-            subscriptionFuture.get(30, TimeUnit.SECONDS);
-            
-            logger.info("Successfully subscribed to {} tags", monitoredTags.size());
-            
-        } catch (TimeoutException e) {
-            logger.error("Timeout subscribing to tags: {}", e.getMessage());
+            TagPath root = TagPathParser.parse(mapping.getSourcePattern());
+            List<TagPath> found = browseTagsRecursive(root.getSource(), root.toStringPartial());
+            if (found.isEmpty()) return false;
+
+            Set<TagPath> fresh = new LinkedHashSet<>(found);
+            fresh.removeAll(monitoredTags);
+            if (fresh.isEmpty()) return true;
+            List<TagPath> tags = new ArrayList<>(fresh);
+            loadTagProperties(tags, buildCombinedPayloadFields(config));
+            GatewayTagManager manager = gatewayContext.getTagManager();
+            List<TagChangeListener> listeners = Collections.nCopies(tags.size(), tagChangeListener);
+            manager.subscribeAsync(tags, listeners).get(30, TimeUnit.SECONDS);
+            monitoredTags.addAll(tags);
+            logger.info("Subscribed to {} tags for {}", tags.size(), mapping.getSourcePattern());
+            return true;
         } catch (InterruptedException e) {
-            logger.warn("Tag subscription interrupted");
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            logger.error("Failed to subscribe to tags", e);
+            logger.warn("Will retry tag mapping {}: {}", mapping.getSourcePattern(), e.getMessage());
         }
+        return false;
     }
-    
+
     /**
      * Tag change listener that handles tag value change events
      */
@@ -188,47 +170,6 @@ public class TagSubscriptionManager {
             // This is more efficient for read-only subscriptions
             return true;
         }
-    }
-    
-    /**
-     * Discovers tags to monitor based on topic mappings configuration
-     */
-    private List<TagPath> discoverTags() {
-        List<TagPath> tagPaths = new ArrayList<>();
-        
-        // Browse tags based on enabled topic mappings
-        if (config.getTopicMappings() != null) {
-            for (com.inductiveautomation.ignition.examples.mqtt.common.model.TopicMapping mapping : config.getTopicMappings()) {
-                if (!mapping.isEnabled()) {
-                    logger.debug("Skipping disabled mapping: {}", mapping.getSourcePattern());
-                    continue;
-                }
-                
-                try {
-                    // Parse the source pattern to extract provider and path
-                    String sourcePattern = mapping.getSourcePattern();
-                    TagPath parsedPath = TagPathParser.parse(sourcePattern);
-                    
-                    List<TagPath> mappingTags = browseTagsRecursive(
-                        parsedPath.getSource(), 
-                        parsedPath.toStringPartial()
-                    );
-                    tagPaths.addAll(mappingTags);
-                    logger.info("Found {} tags for mapping '{}' -> '{}'", 
-                        mappingTags.size(), 
-                        mapping.getSourcePattern(), 
-                        mapping.getTopicPrefix());
-                } catch (Exception e) {
-                    logger.error("Error browsing tags for mapping '{}': {}", 
-                        mapping.getSourcePattern(), e.getMessage(), e);
-                }
-            }
-        }
-        
-        // Remove duplicates
-        return tagPaths.stream()
-            .distinct()
-            .collect(Collectors.toList());
     }
     
     /**
@@ -301,7 +242,7 @@ public class TagSubscriptionManager {
             logger.debug("Tag browsing interrupted");
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            logger.error("Error browsing tags at {}/{}: {}", 
+            logger.warn("Error browsing tags at {}/{}: {}",
                         providerName, path, e.getMessage());
         }
         
@@ -1079,6 +1020,10 @@ public class TagSubscriptionManager {
      * Shuts down the tag subscription manager
      */
     public void shutdown() {
+        if (discovery != null) {
+            discovery.close();
+            discovery = null;
+        }
         logger.info("Shutting down tag subscription manager");
         
         // Unsubscribe from all tags
@@ -1109,14 +1054,6 @@ public class TagSubscriptionManager {
             }
         }
         
-        // Cancel any pending subscription futures
-        for (CompletableFuture<Void> future : subscriptionFutures) {
-            if (!future.isDone()) {
-                future.cancel(true);
-            }
-        }
-        subscriptionFutures.clear();
-
         try {
             batchScheduler.shutdownNow();
         } catch (Exception e) {

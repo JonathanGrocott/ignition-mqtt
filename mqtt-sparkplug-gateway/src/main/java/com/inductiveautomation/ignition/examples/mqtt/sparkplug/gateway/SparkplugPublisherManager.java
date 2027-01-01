@@ -8,256 +8,168 @@ import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.*;
 
 import static com.inductiveautomation.ignition.examples.mqtt.common.MqttModuleConstants.*;
 
 public class SparkplugPublisherManager {
-
     private static final Logger logger = LoggerFactory.getLogger(SparkplugPublisherManager.class);
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "Sparkplug-Session");
+        thread.setDaemon(true);
+        return thread;
+    });
 
-    private final AtomicReference<MqttBrokerConfig> config = new AtomicReference<>();
-    private final AtomicReference<ConnectionState> connectionState = new AtomicReference<>(ConnectionState.DISCONNECTED);
-    private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
-    private volatile boolean slowReconnectMode = false;
-
-    private volatile MqttClient mqttClient;
-    private ScheduledExecutorService reconnectScheduler;
-    private volatile boolean shouldBeConnected = false;
-    private volatile String willTopic;
-    private volatile byte[] willPayload;
-    private volatile int willQos;
-    private volatile boolean willRetained;
-    private volatile SparkplugCommandListener commandListener;
-
-    public SparkplugPublisherManager() {
-        this.reconnectScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "Sparkplug-Reconnect-Thread");
-            t.setDaemon(true);
-            return t;
-        });
+    interface Session {
+        void configureWill(MqttConnectOptions options);
+        void restore() throws MqttException;
+        void onCommand(String topic, byte[] payload) throws MqttException;
     }
 
-    public synchronized void connect(
-        MqttBrokerConfig config,
-        String willTopic,
-        byte[] willPayload,
-        int willQos,
-        boolean willRetained
-    ) {
-        if (config == null) {
-            logger.warn("Cannot connect: configuration is null");
-            return;
-        }
+    private volatile MqttClient client;
+    private volatile ConnectionState state = ConnectionState.DISCONNECTED;
+    private MqttBrokerConfig config;
+    private Session session;
+    private int attempts;
+    private ScheduledFuture<?> retry;
 
+    public synchronized void connect(MqttBrokerConfig config, Session session) {
+        this.config = config;
+        this.session = session;
+        doConnect();
+    }
+
+    // Session setup and data flushes share this monitor. No data may overtake births.
+    private synchronized void doConnect() {
+        if (worker.isShutdown()) return;
+        retry = null;
+        state = ConnectionState.CONNECTING;
         try {
             config.validate();
-        } catch (IllegalArgumentException e) {
-            logger.error("Invalid MQTT configuration: {}", e.getMessage());
-            setConnectionState(ConnectionState.ERROR);
-            return;
-        }
-
-        this.config.set(config);
-        this.shouldBeConnected = true;
-        this.willTopic = willTopic;
-        this.willPayload = willPayload;
-        this.willQos = willQos;
-        this.willRetained = willRetained;
-
-        logger.info("Initiating Sparkplug MQTT connection to {}", config.getBrokerUrl());
-        doConnect(willTopic, willPayload, willQos, willRetained);
-    }
-
-    private synchronized void doConnect(String willTopic, byte[] willPayload, int willQos, boolean willRetained) {
-        MqttBrokerConfig cfg = config.get();
-        if (cfg == null) {
-            logger.warn("Cannot connect: no configuration available");
-            return;
-        }
-
-        setConnectionState(ConnectionState.CONNECTING);
-        try {
-            String brokerUrl = cfg.getEffectiveBrokerUrl();
-            if (mqttClient != null && mqttClient.isConnected()) {
-                mqttClient.disconnect();
-            }
-
-            mqttClient = new MqttClient(
-                brokerUrl,
-                cfg.getClientId(),
-                new MemoryPersistence()
-            );
-
-            mqttClient.setCallback(new MqttCallback() {
+            MqttConnectOptions options = MqttConnectionOptionsFactory.build(config);
+            session.configureWill(options);
+            MqttClient next = new MqttClient(config.getEffectiveBrokerUrl(),
+                config.getClientId(), new MemoryPersistence());
+            client = next;
+            next.setCallback(new MqttCallback() {
                 @Override
                 public void connectionLost(Throwable cause) {
-                    logger.warn("Sparkplug MQTT connection lost for client '{}' to {}: {}",
-                        cfg.getClientId(), brokerUrl, cause.getMessage());
-                    setConnectionState(ConnectionState.RECONNECTING);
-                    scheduleReconnect();
+                    dispatch(next, () -> reconnect(cause));
                 }
 
                 @Override
                 public void messageArrived(String topic, MqttMessage message) {
-                    SparkplugCommandListener listener = commandListener;
-                    if (listener != null) {
-                        listener.onCommand(topic, message.getPayload());
-                    }
+                    byte[] payload = message.getPayload();
+                    dispatch(next, () -> {
+                        try {
+                            session.onCommand(topic, payload);
+                        } catch (MqttException e) {
+                            reconnect(e);
+                        }
+                    });
                 }
 
                 @Override
-                public void deliveryComplete(IMqttDeliveryToken token) {
+                public void deliveryComplete(IMqttDeliveryToken token) {}
+            });
+            next.connect(options);
+            restoreSession();
+        } catch (IllegalArgumentException e) {
+            closeClient();
+            state = ConnectionState.ERROR;
+            logger.error("Invalid Sparkplug MQTT configuration", e);
+        } catch (MqttException | RuntimeException e) {
+            reconnect(e);
+        }
+    }
+
+    // Paho callbacks must return before we perform blocking MQTT operations.
+    private void dispatch(MqttClient source, Runnable task) {
+        try {
+            worker.execute(() -> {
+                synchronized (this) {
+                    if (client == source && !worker.isShutdown()) task.run();
                 }
             });
-
-            MqttConnectOptions options = buildConnectOptions(cfg, willTopic, willPayload, willQos, willRetained);
-            mqttClient.connect(options);
-            setConnectionState(ConnectionState.CONNECTED);
-            reconnectAttempts.set(0);
-            slowReconnectMode = false;
-            logger.info("Connected to Sparkplug MQTT broker: {} (client ID: '{}')",
-                brokerUrl, cfg.getClientId());
-
-        } catch (IllegalArgumentException e) {
-            logger.error("Invalid TLS/MQTT connection configuration for {}: {}", cfg.getBrokerUrl(), e.getMessage());
-            setConnectionState(ConnectionState.ERROR);
-        } catch (MqttException e) {
-            logger.error("Failed to connect to Sparkplug MQTT broker: {} - {}",
-                cfg.getBrokerUrl(), e.getMessage(), e);
-            setConnectionState(ConnectionState.RECONNECTING);
-            scheduleReconnect();
+        } catch (RejectedExecutionException ignored) {
+            // An in-flight callback raced shutdown.
         }
     }
 
-    private MqttConnectOptions buildConnectOptions(
-        MqttBrokerConfig cfg,
-        String willTopic,
-        byte[] willPayload,
-        int willQos,
-        boolean willRetained
-    ) {
-        MqttConnectOptions options = MqttConnectionOptionsFactory.build(cfg);
-
-        if (willTopic != null && willPayload != null) {
-            options.setWill(willTopic, willPayload, willQos, willRetained);
-        }
-
-        return options;
-    }
-
-    private void scheduleReconnect() {
-        if (!shouldBeConnected) {
-            return;
-        }
-
-        if (slowReconnectMode) {
-            long slowDelayMs = getSlowReconnectDelayMs();
-            reconnectScheduler.schedule(() -> {
-                if (shouldBeConnected) {
-                    doConnect(willTopic, willPayload, willQos, willRetained);
-                }
-            }, slowDelayMs, TimeUnit.MILLISECONDS);
-            return;
-        }
-
-        int attempts = reconnectAttempts.incrementAndGet();
-        if (attempts > MAX_RECONNECT_ATTEMPTS) {
-            slowReconnectMode = true;
-            long slowDelayMs = getSlowReconnectDelayMs();
-            reconnectScheduler.schedule(() -> {
-                if (shouldBeConnected) {
-                    doConnect(willTopic, willPayload, willQos, willRetained);
-                }
-            }, slowDelayMs, TimeUnit.MILLISECONDS);
-            return;
-        }
-
-        long delay = Math.min(
-            MAX_RECONNECT_DELAY,
-            INITIAL_RECONNECT_DELAY * (long) Math.pow(2, attempts - 1)
-        );
-
-        reconnectScheduler.schedule(() -> {
-            if (shouldBeConnected) {
-                doConnect(willTopic, willPayload, willQos, willRetained);
-            }
-        }, delay, TimeUnit.MILLISECONDS);
-    }
-
-    private long getSlowReconnectDelayMs() {
-        MqttBrokerConfig cfg = config.get();
-        int intervalSeconds = cfg != null ? cfg.getSlowReconnectIntervalSeconds() : 0;
-        if (intervalSeconds <= 0) {
-            intervalSeconds = DEFAULT_SLOW_RECONNECT_INTERVAL_SECONDS;
-        }
-        return TimeUnit.SECONDS.toMillis(intervalSeconds);
-    }
-
-    public boolean publish(String topic, byte[] payload, int qos, boolean retained) {
-        if (!isConnected()) {
-            return false;
-        }
-
+    synchronized void restoreSession() {
+        if (client == null) return;
         try {
-            MqttMessage message = new MqttMessage(payload);
-            message.setQos(qos);
-            message.setRetained(retained);
-            mqttClient.publish(topic, message);
+            session.restore();
+            state = ConnectionState.CONNECTED;
+            attempts = 0;
+            logger.info("Sparkplug session ready for {}", config.getClientId());
+        } catch (MqttException | RuntimeException e) {
+            reconnect(e);
+        }
+    }
+
+    private void reconnect(Throwable failure) {
+        if (worker.isShutdown() || retry != null) return;
+        state = ConnectionState.RECONNECTING;
+        closeClient();
+        int seconds = config.getSlowReconnectIntervalSeconds();
+        long delay = ++attempts > MAX_RECONNECT_ATTEMPTS
+            ? TimeUnit.SECONDS.toMillis(seconds > 0 ? seconds : DEFAULT_SLOW_RECONNECT_INTERVAL_SECONDS)
+            : Math.min(MAX_RECONNECT_DELAY, INITIAL_RECONNECT_DELAY * (1L << (attempts - 1)));
+        logger.warn("Sparkplug session lost for {}, retrying in {} ms: {}",
+            config.getClientId(), delay, failure.toString());
+        retry = worker.schedule(this::doConnect, delay, TimeUnit.MILLISECONDS);
+    }
+
+    void subscribe(String topic, int qos) throws MqttException {
+        client.subscribe(topic, qos);
+    }
+
+    void publishRequired(String topic, byte[] payload, int qos, boolean retained) throws MqttException {
+        client.publish(topic, payload, qos, retained);
+    }
+
+    public synchronized boolean publish(String topic, byte[] payload, int qos, boolean retained) {
+        if (!isConnected()) return false;
+        try {
+            publishRequired(topic, payload, qos, retained);
             return true;
         } catch (MqttException e) {
-            logger.error("Failed to publish Sparkplug message to '{}': {}", topic, e.getMessage());
+            logger.warn("Failed to publish Sparkplug message to {}: {}", topic, e.getMessage());
             return false;
         }
-    }
-
-    public boolean subscribe(String topic, int qos) {
-        if (!isConnected()) {
-            return false;
-        }
-        try {
-            mqttClient.subscribe(topic, qos);
-            return true;
-        } catch (MqttException e) {
-            logger.warn("Failed to subscribe to {}: {}", topic, e.getMessage());
-            return false;
-        }
-    }
-
-    public void setCommandListener(SparkplugCommandListener listener) {
-        this.commandListener = listener;
     }
 
     public boolean isConnected() {
-        return mqttClient != null && mqttClient.isConnected();
+        MqttClient current = client;
+        return state == ConnectionState.CONNECTED && current != null && current.isConnected();
     }
 
     public ConnectionState getConnectionState() {
-        return connectionState.get();
+        return state;
     }
 
-    public void disconnect() {
-        shouldBeConnected = false;
-        slowReconnectMode = false;
+    private void closeClient() {
+        MqttClient old = client;
+        client = null;
+        if (old == null) return;
         try {
-            if (mqttClient != null) {
-                mqttClient.disconnect();
-            }
+            if (old.isConnected()) old.disconnect();
         } catch (MqttException e) {
-            logger.warn("Error disconnecting Sparkplug MQTT client: {}", e.getMessage());
+            logger.warn("Failed to disconnect Sparkplug client", e);
+        } finally {
+            try {
+                old.close(true);
+            } catch (MqttException e) {
+                logger.warn("Failed to close Sparkplug client", e);
+            }
         }
-        setConnectionState(ConnectionState.DISCONNECTED);
     }
 
-    private void setConnectionState(ConnectionState state) {
-        connectionState.set(state);
-    }
-
-    public interface SparkplugCommandListener {
-        void onCommand(String topic, byte[] payload);
+    public synchronized void disconnect() {
+        state = ConnectionState.DISCONNECTED;
+        if (retry != null) retry.cancel(false);
+        worker.shutdown();
+        closeClient();
     }
 }

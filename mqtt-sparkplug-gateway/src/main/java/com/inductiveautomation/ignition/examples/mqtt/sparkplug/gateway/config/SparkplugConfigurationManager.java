@@ -35,8 +35,9 @@ public class SparkplugConfigurationManager {
 
             Long brokerId;
             if (brokers.isEmpty()) {
-                SparkplugBrokerConfigRecord brokerRecord = new SparkplugBrokerConfigRecord();
+                SparkplugBrokerConfigRecord brokerRecord = db.createNew(SparkplugBrokerConfigRecord.META);
                 brokerRecord.setName(DEFAULT_BROKER_NAME);
+                brokerRecord.setEnabled(false);
                 db.save(brokerRecord);
                 brokerId = brokerRecord.getId();
                 logger.info("Created default Sparkplug broker configuration");
@@ -47,9 +48,10 @@ public class SparkplugConfigurationManager {
             SQuery<SparkplugPublishConfigRecord> publishQuery = new SQuery<>(SparkplugPublishConfigRecord.META);
             List<SparkplugPublishConfigRecord> publishConfigs = db.query(publishQuery);
             if (publishConfigs.isEmpty()) {
-                SparkplugPublishConfigRecord publishRecord = new SparkplugPublishConfigRecord();
+                SparkplugPublishConfigRecord publishRecord = db.createNew(SparkplugPublishConfigRecord.META);
                 publishRecord.setName(DEFAULT_PUBLISH_CONFIG_NAME);
                 publishRecord.setBrokerConfigId(brokerId);
+                publishRecord.setEnabled(false);
                 db.save(publishRecord);
                 logger.info("Created default Sparkplug publish configuration");
             }
@@ -92,12 +94,10 @@ public class SparkplugConfigurationManager {
         config.validate();
         try {
             PersistenceInterface db = context.getPersistenceInterface();
-            SparkplugPublishConfigRecord record = new SparkplugPublishConfigRecord();
-            if (config.getId() != null) {
-                record = db.find(SparkplugPublishConfigRecord.META, config.getId());
-                if (record == null) {
-                    record = new SparkplugPublishConfigRecord();
-                }
+            SparkplugPublishConfigRecord record = config.getId() == null
+                ? null : db.find(SparkplugPublishConfigRecord.META, config.getId());
+            if (record == null) {
+                record = db.createNew(SparkplugPublishConfigRecord.META);
             }
             SparkplugRecordMapper.updateRecord(record, config);
             db.save(record);

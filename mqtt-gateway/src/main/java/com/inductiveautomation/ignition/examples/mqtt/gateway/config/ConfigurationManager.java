@@ -478,6 +478,7 @@ public class ConfigurationManager {
                 
                 // Create default broker config (disabled)
                 MqttBrokerConfigRecord brokerRecord = db.createNew(MqttBrokerConfigRecord.META);
+                brokerRecord.setName(DEFAULT_BROKER_NAME);
                 brokerRecord.setBrokerUrl("tcp://localhost:1883");
                 brokerRecord.setClientId("ignition-mqtt-publisher");
                 brokerRecord.setEnabled(false);
