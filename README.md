@@ -85,7 +85,7 @@ git push origin v1.1.6
 
 ### Download Pre-built Modules
 
-Download the latest `.modl` file from the [Releases page](https://github.com/someoneslab/ignition-mqtt/releases).
+Download the latest `.modl` file from the [Releases page](https://github.com/JonathanGrocott/ignition-mqtt/releases).
 
 ### Or Build from Source
 
@@ -234,7 +234,7 @@ publishes to both `enterprise/site1/area1/line1/asset1/temp` and
 
 ## Quick Start
 
-1. **Download and Install**: Get the latest `.modl` file from [Releases](https://github.com/someoneslab/ignition-mqtt/releases) and install via Config > Modules
+1. **Download and Install**: Get the latest `.modl` file from [Releases](https://github.com/JonathanGrocott/ignition-mqtt/releases) and install via Config > Modules
 2. **Setup Broker**: Navigate to Config > MQTT UNS Publisher > Broker Configuration and add your MQTT broker
 3. **Configure Publishing**: Go to Tag Publishing Configuration and create topic mappings for your tags
 4. **Monitor**: Check the Status Dashboard to verify brokers are connected and tags are publishing
@@ -454,7 +454,7 @@ Custom overrides allow any tag to publish to a specific topic.
 ## Testing
 
 **Quick Test:**
-1. Install module from [Releases](https://github.com/someoneslab/ignition-mqtt/releases)
+1. Install module from [Releases](https://github.com/JonathanGrocott/ignition-mqtt/releases)
 2. Set up Mosquitto broker: `brew install mosquitto && brew services start mosquitto`
 3. Subscribe to all topics: `mosquitto_sub -h localhost -t '#' -v`
 4. Configure broker and topic mappings via web UI
