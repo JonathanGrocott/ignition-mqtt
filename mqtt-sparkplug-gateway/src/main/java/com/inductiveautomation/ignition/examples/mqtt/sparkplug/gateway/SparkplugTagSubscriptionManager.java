@@ -34,9 +34,11 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.stream.Collectors;
+import com.inductiveautomation.ignition.examples.mqtt.common.MappingDiscovery;
+import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.MqttException;
 
-public class SparkplugTagSubscriptionManager {
+public class SparkplugTagSubscriptionManager implements SparkplugPublisherManager.Session {
 
     private static final Logger logger = LoggerFactory.getLogger(SparkplugTagSubscriptionManager.class);
     private static final String NODE_KEY = "__node__";
@@ -78,69 +80,63 @@ public class SparkplugTagSubscriptionManager {
         this.brokerConfig = brokerConfig;
     }
 
+    private MappingDiscovery<SparkplugDeviceMapping> discovery;
+    private EdgeKey primaryEdge;
+    private volatile boolean stopping;
+
     public void start() {
-        if (!publishConfig.isEnabled()) {
-            return;
-        }
+        if (!publishConfig.isEnabled()) return;
+        discovery = new MappingDiscovery<>(
+            publishConfig.getDeviceMappings().stream().filter(SparkplugDeviceMapping::isEnabled).toList(),
+            this::subscribeMapping, this::onMappingsAdded);
+        discovery.start();
+    }
 
-        monitoredTags.clear();
-        tagDeviceMap.clear();
-        tagMetricMap.clear();
-        tagEdgeMap.clear();
-        deviceTagsMap.clear();
-        sequenceMap.clear();
+    private void onMappingsAdded() {
+        synchronized (publisherManager) {
+            if (primaryEdge == null) {
+                primaryEdge = getPrimaryEdgeKey();
+                publisherManager.connect(brokerConfig, this);
+            } else {
+                publisherManager.restoreSession();
+            }
+        }
+    }
+
+    @Override
+    public void configureWill(MqttConnectOptions options) {
+        // The will and birth must carry the same bdSeq for this connection.
+        long bdSeq = bdSeqManager.next();
         bdSeqMap.clear();
+        for (EdgeKey edge : sequenceMap.keySet()) bdSeqMap.put(edge, bdSeq);
+        byte[] death = payloadBuilder.buildPayload(0, Collections.singletonList(buildBdSeqMetric(bdSeq)));
+        options.setWill(SparkplugTopicBuilder.nodeDeath(primaryEdge.groupId, primaryEdge.edgeNodeId),
+            death, brokerConfig.getQos(), true);
+    }
 
-        List<TagPath> tags = browseTags();
-        if (tags.isEmpty()) {
-            logger.warn("No Sparkplug tags found for config {}", publishConfig.getName());
-            return;
+    @Override
+    public void restore() throws MqttException {
+        // Discard queued samples from the old session before reading a fresh snapshot.
+        batchBuffers.values().forEach(MetricBatchBuffer::drain);
+        for (EdgeKey edge : sequenceMap.keySet()) {
+            publisherManager.subscribe(SparkplugTopicBuilder.nodeCommand(edge.groupId, edge.edgeNodeId),
+                brokerConfig.getQos());
+            publisherManager.subscribe(SparkplugTopicBuilder.deviceCommandWildcard(edge.groupId, edge.edgeNodeId),
+                brokerConfig.getQos());
         }
-
-        monitoredTags.addAll(tags);
-        subscribeToTags();
-
-        EdgeKey primaryEdge = getPrimaryEdgeKey();
-        if (primaryEdge == null) {
-            logger.warn("Sparkplug publish config has no group/edge mapping: {}", publishConfig.getName());
-            return;
-        }
-
-        long currentBdSeq = bdSeqMap.computeIfAbsent(primaryEdge, ignored -> bdSeqManager.next());
-        SparkplugSequence sequence = sequenceMap.computeIfAbsent(primaryEdge, ignored -> new SparkplugSequence());
-
-        byte[] deathPayload = payloadBuilder.buildPayload(sequence.next(),
-            Collections.singletonList(buildBdSeqMetric(currentBdSeq))
-        );
-
-        publisherManager.setCommandListener(this::handleCommand);
-        publisherManager.connect(
-            brokerConfig,
-            SparkplugTopicBuilder.nodeDeath(primaryEdge.groupId, primaryEdge.edgeNodeId),
-            deathPayload,
-            brokerConfig.getQos(),
-            true
-        );
-
-        if (sequenceMap.size() > 1) {
-            logger.warn("Multiple Sparkplug edge nodes detected; using single MQTT client for LWT and commands");
-        }
-
-        for (EdgeKey edgeKey : sequenceMap.keySet()) {
-            publisherManager.subscribe(
-                SparkplugTopicBuilder.nodeCommand(edgeKey.groupId, edgeKey.edgeNodeId),
-                brokerConfig.getQos()
-            );
-            publisherManager.subscribe(
-                SparkplugTopicBuilder.deviceCommandWildcard(edgeKey.groupId, edgeKey.edgeNodeId),
-                brokerConfig.getQos()
-            );
-        }
-
         publishBirthMessages();
     }
 
     public void shutdown() {
+        stopping = true;
+        if (discovery != null) discovery.close();
+        synchronized (publisherManager) {
+            stopSession();
+            publisherManager.disconnect();
+        }
+    }
+
+    private void stopSession() {
         flushAllBatches();
         for (EdgeKey edgeKey : sequenceMap.keySet()) {
             try {
@@ -186,73 +182,43 @@ public class SparkplugTagSubscriptionManager {
         batchScheduler.shutdownNow();
     }
 
-    private void subscribeToTags() {
-        if (monitoredTags.isEmpty()) {
-            return;
-        }
+    private boolean subscribeMapping(SparkplugDeviceMapping mapping) {
         try {
-            GatewayTagManager tagManager = gatewayContext.getTagManager();
-            List<TagChangeListener> listeners = new ArrayList<>();
-            for (int i = 0; i < monitoredTags.size(); i++) {
-                listeners.add(tagChangeListener);
+            TagPath root = TagPathParser.parse(mapping.getSourcePattern());
+            EdgeKey edge = resolveEdgeKey(mapping);
+            if (edge == null) return false;
+            List<TagPath> found = browseTagsRecursive(root.getSource(), root.toStringPartial());
+            if (found.isEmpty()) return false;
+            List<TagPath> tags = found.stream().distinct().filter(path -> !tagEdgeMap.containsKey(path)).toList();
+            if (tags.isEmpty()) return true;
+            List<TagChangeListener> listeners = Collections.nCopies(tags.size(), tagChangeListener);
+            gatewayContext.getTagManager().subscribeAsync(tags, listeners).get(10, TimeUnit.SECONDS);
+            synchronized (publisherManager) {
+                String device = normalizeDeviceKey(mapping.getDeviceId());
+                monitoredTags.addAll(tags);
+                deviceTagsMap.computeIfAbsent(edge, ignored -> new java.util.concurrent.ConcurrentHashMap<>())
+                    .computeIfAbsent(device, ignored -> new ArrayList<>()).addAll(tags);
+                sequenceMap.computeIfAbsent(edge, ignored -> new SparkplugSequence());
+                bdSeqMap.putIfAbsent(edge, bdSeqManager.current());
+                for (TagPath tag : tags) {
+                    tagDeviceMap.put(tag, device);
+                    tagMetricMap.put(tag, resolveMetricName(tag, mapping.getSourcePattern()));
+                    tagEdgeMap.put(tag, edge);
+                }
             }
-            CompletableFuture<Void> subscriptionFuture = tagManager.subscribeAsync(monitoredTags, listeners);
-            subscriptionFuture.get(10, TimeUnit.SECONDS);
-            logger.info("Subscribed to {} Sparkplug tags for config {}", monitoredTags.size(), publishConfig.getName());
+            logger.info("Subscribed to {} Sparkplug tags for {}", tags.size(), mapping.getSourcePattern());
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } catch (Exception e) {
-            logger.error("Failed to subscribe to Sparkplug tags", e);
+            logger.warn("Will retry Sparkplug mapping {}: {}", mapping.getSourcePattern(), e.getMessage());
         }
+        return false;
     }
 
-    private void publishBirthMessages() {
-        java.util.Map<TagPath, QualifiedValue> values = readCurrentValues(monitoredTags);
-
-        for (EdgeKey edgeKey : sequenceMap.keySet()) {
-            if (edgeKey == null) {
-                continue;
-            }
-            SparkplugSequence sequence = sequenceMap.get(edgeKey);
-            if (sequence == null) {
-                continue;
-            }
-            Long bdSeq = bdSeqMap.get(edgeKey);
-            if (bdSeq == null) {
-                bdSeq = bdSeqManager.next();
-                bdSeqMap.put(edgeKey, bdSeq);
-            }
-
-            List<TagPath> nodeTags = tagsForEdge(edgeKey, null);
-            List<Metric> nodeMetrics = buildMetricsForTags(values, nodeTags);
-            nodeMetrics.add(buildBdSeqMetric(bdSeq));
-
-            sequence.reset();
-            byte[] payload = payloadBuilder.buildPayload(sequence.next(), nodeMetrics);
-            publisherManager.publish(
-                SparkplugTopicBuilder.nodeBirth(edgeKey.groupId, edgeKey.edgeNodeId),
-                payload,
-                brokerConfig.getQos(),
-                true
-            );
-
-            java.util.Map<String, List<TagPath>> deviceMap = deviceTagsMap.get(edgeKey);
-            if (deviceMap == null) {
-                continue;
-            }
-            for (String deviceId : deviceMap.keySet()) {
-                if (deviceId == null || deviceId.trim().isEmpty()) {
-                    continue;
-                }
-                List<Metric> deviceMetrics = buildMetricsForTags(values, deviceMap.get(deviceId));
-                deviceMetrics.add(buildBdSeqMetric(bdSeq));
-                byte[] devicePayload = payloadBuilder.buildPayload(sequence.next(), deviceMetrics);
-                publisherManager.publish(
-                    SparkplugTopicBuilder.deviceBirth(edgeKey.groupId, edgeKey.edgeNodeId, deviceId),
-                    devicePayload,
-                    brokerConfig.getQos(),
-                    true
-                );
-            }
-        }
+    private void publishBirthMessages() throws MqttException {
+        var values = readCurrentValues(monitoredTags);
+        for (EdgeKey edge : sequenceMap.keySet()) publishEdgeBirth(edge, values);
     }
 
     private void publishDeviceBirth(EdgeKey edgeKey, String deviceId) {
@@ -289,29 +255,18 @@ public class SparkplugTagSubscriptionManager {
         );
     }
 
-    private void publishEdgeBirth(EdgeKey edgeKey) {
-        if (edgeKey == null) {
-            return;
-        }
-        java.util.Map<TagPath, QualifiedValue> values = readCurrentValues(monitoredTags);
+    private void publishEdgeBirth(EdgeKey edgeKey, java.util.Map<TagPath, QualifiedValue> values)
+            throws MqttException {
         SparkplugSequence sequence = sequenceMap.get(edgeKey);
-        if (sequence == null) {
-            sequence = new SparkplugSequence();
-            sequenceMap.put(edgeKey, sequence);
-        }
-        Long bdSeq = bdSeqMap.get(edgeKey);
-        if (bdSeq == null) {
-            bdSeq = bdSeqManager.next();
-            bdSeqMap.put(edgeKey, bdSeq);
-        }
-
+        if (sequence == null) return;
+        long bdSeq = bdSeqMap.get(edgeKey);
         List<TagPath> nodeTags = tagsForEdge(edgeKey, null);
         List<Metric> nodeMetrics = buildMetricsForTags(values, nodeTags);
         nodeMetrics.add(buildBdSeqMetric(bdSeq));
 
         sequence.reset();
         byte[] payload = payloadBuilder.buildPayload(sequence.next(), nodeMetrics);
-        publisherManager.publish(
+        publisherManager.publishRequired(
             SparkplugTopicBuilder.nodeBirth(edgeKey.groupId, edgeKey.edgeNodeId),
             payload,
             brokerConfig.getQos(),
@@ -323,58 +278,19 @@ public class SparkplugTagSubscriptionManager {
             return;
         }
         for (String deviceId : deviceMap.keySet()) {
-            if (deviceId == null || deviceId.trim().isEmpty()) {
+            if (NODE_KEY.equals(deviceId)) {
                 continue;
             }
             List<Metric> deviceMetrics = buildMetricsForTags(values, deviceMap.get(deviceId));
             deviceMetrics.add(buildBdSeqMetric(bdSeq));
             byte[] devicePayload = payloadBuilder.buildPayload(sequence.next(), deviceMetrics);
-            publisherManager.publish(
+            publisherManager.publishRequired(
                 SparkplugTopicBuilder.deviceBirth(edgeKey.groupId, edgeKey.edgeNodeId, deviceId),
                 devicePayload,
                 brokerConfig.getQos(),
                 true
             );
         }
-    }
-
-    private List<TagPath> browseTags() {
-        List<TagPath> tagPaths = new ArrayList<>();
-        for (SparkplugDeviceMapping mapping : publishConfig.getDeviceMappings()) {
-            if (mapping == null || !mapping.isEnabled()) {
-                continue;
-            }
-            try {
-                TagPath parsedPath = TagPathParser.parse(mapping.getSourcePattern());
-                EdgeKey edgeKey = resolveEdgeKey(mapping);
-                if (edgeKey == null || edgeKey.groupId == null || edgeKey.edgeNodeId == null) {
-                    logger.warn("Skipping Sparkplug mapping with missing group/edge: {}", mapping.getSourcePattern());
-                    continue;
-                }
-                List<TagPath> mappingTags = browseTagsRecursive(
-                    parsedPath.getSource(),
-                    parsedPath.toStringPartial()
-                );
-                tagPaths.addAll(mappingTags);
-                String deviceKey = normalizeDeviceKey(mapping.getDeviceId());
-                for (TagPath tagPath : mappingTags) {
-                    tagDeviceMap.put(tagPath, deviceKey);
-                    tagMetricMap.put(tagPath, resolveMetricName(tagPath, mapping.getSourcePattern()));
-                    tagEdgeMap.put(tagPath, edgeKey);
-                    deviceTagsMap
-                        .computeIfAbsent(edgeKey, ignored -> new java.util.concurrent.ConcurrentHashMap<>())
-                        .computeIfAbsent(deviceKey, ignored -> new ArrayList<>())
-                        .add(tagPath);
-                    sequenceMap.computeIfAbsent(edgeKey, ignored -> new SparkplugSequence());
-                    bdSeqMap.computeIfAbsent(edgeKey, ignored -> bdSeqManager.next());
-                }
-            } catch (Exception e) {
-                logger.warn("Error browsing Sparkplug tags for mapping {}: {}",
-                    mapping.getSourcePattern(), e.getMessage());
-            }
-        }
-
-        return tagPaths.stream().distinct().collect(Collectors.toList());
     }
 
     private List<TagPath> browseTagsRecursive(String providerName, String path) {
@@ -456,7 +372,7 @@ public class SparkplugTagSubscriptionManager {
     private class SparkplugTagChangeListener implements TagChangeListener {
         @Override
         public void tagChanged(TagChangeEvent event) {
-            if (event == null) {
+            if (stopping || event == null) {
                 return;
             }
             TagPath tagPath = event.getTagPath();
@@ -662,13 +578,11 @@ public class SparkplugTagSubscriptionManager {
     }
 
     private void flushBatch(BatchKey batchKey, MetricBatchBuffer buffer, SparkplugSequence sequence) {
-        List<Metric> batch = buffer.drain();
-        if (batch.isEmpty()) {
-            return;
-        }
-        publishBatch(batchKey, batch, sequence);
-        if (buffer.isIdle()) {
-            batchBuffers.remove(batchKey, buffer);
+        synchronized (publisherManager) {
+            List<Metric> batch = buffer.drain();
+            if (!batch.isEmpty() && publisherManager.isConnected()) {
+                publishBatch(batchKey, batch, sequence);
+            }
         }
     }
 
@@ -700,7 +614,8 @@ public class SparkplugTagSubscriptionManager {
         }
     }
 
-    private void handleCommand(String topic, byte[] payload) {
+    @Override
+    public void onCommand(String topic, byte[] payload) throws MqttException {
         if (topic == null || payload == null) {
             return;
         }
@@ -711,7 +626,7 @@ public class SparkplugTagSubscriptionManager {
             logger.info("Received Sparkplug NCMD rebirth request");
             EdgeKey edgeKey = extractEdgeKey(topic);
             if (edgeKey != null) {
-                publishEdgeBirth(edgeKey);
+                publishEdgeBirth(edgeKey, readCurrentValues(monitoredTags));
             } else {
                 publishBirthMessages();
             }
@@ -874,11 +789,6 @@ public class SparkplugTagSubscriptionManager {
             }
         }
 
-        boolean isIdle() {
-            synchronized (lock) {
-                return metrics.isEmpty() && (flushTask == null || flushTask.isDone());
-            }
-        }
     }
 
     private static class BatchKey {

@@ -7,7 +7,7 @@ public class SparkplugSequence {
     private final AtomicInteger sequence = new AtomicInteger(0);
 
     public int next() {
-        return sequence.updateAndGet(current -> (current + 1) & 0xFF);
+        return sequence.getAndUpdate(current -> (current + 1) & 0xFF);
     }
 
     public int current() {

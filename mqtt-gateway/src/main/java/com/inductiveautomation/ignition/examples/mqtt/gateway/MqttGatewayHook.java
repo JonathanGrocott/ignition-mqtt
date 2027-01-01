@@ -368,6 +368,7 @@ public class MqttGatewayHook extends AbstractGatewayModuleHook {
         double publishSuccessRate = statistics.getPublishSuccessRate();
         long messagesFailed = statistics.getMessagesFailedToPublish();
         
+        int pending = tagSubscriptionManager.getPendingMappingCount();
         // Determine health based on broker status
         if (totalBrokers == 0) {
             healthLevel = ModuleHealthStatus.HealthLevel.HEALTHY;
@@ -378,6 +379,11 @@ public class MqttGatewayHook extends AbstractGatewayModuleHook {
             healthLevel = ModuleHealthStatus.HealthLevel.HEALTHY;
             statusMessage = String.format("%d broker(s) available - add topic mappings to activate", totalBrokers);
             healthy = true;
+        } else if (pending > 0 && connectedBrokers > 0) {
+            healthLevel = ModuleHealthStatus.HealthLevel.DEGRADED;
+            statusMessage = String.format("Retrying tag discovery for %d mapping(s), monitoring %d tags",
+                pending, tagSubscriptionManager.getMonitoredTagCount());
+            healthy = false;
         } else if (connectedBrokers == activeBrokers && publishSuccessRate >= 95.0) {
             healthLevel = ModuleHealthStatus.HealthLevel.HEALTHY;
             statusMessage = String.format("All %d broker(s) connected, operating normally", connectedBrokers);

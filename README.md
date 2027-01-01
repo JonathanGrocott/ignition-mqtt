@@ -77,8 +77,8 @@ GitHub releases are created by pushing a version tag. The release workflow build
 
 ```bash
 git push origin main
-git tag -a v1.1.6 -m "Release v1.1.6"
-git push origin v1.1.6
+git tag -a v1.1.7 -m "Release v1.1.7"
+git push origin v1.1.7
 ```
 
 ## Installation
@@ -263,13 +263,20 @@ For detailed setup instructions for various brokers, see the [MQTT documentation
 
 ## Development Status
 
-**Current Version**: 1.1.6
+**Current Version**: 1.1.7
 
 ### Status
 - **MQTT UNS Publisher**: Supports MQTT 3.1.1 over plaintext or server-authenticated TLS, including broker-specific CA bundles.
 - **MQTT SparkplugB Publisher**: Preview/experimental. Core publish path works, but spec compliance gaps remain.
 
-### Recent Updates (v1.1.6)
+### Recent Updates (v1.1.7)
+- Both publishers retry missing tag mappings after startup without resubscribing to working mappings.
+- UNS reports degraded health while it waits for tags on a connected broker.
+- SparkplugB restores node and device command subscriptions and sends fresh birth messages before data resumes after a reconnect.
+- Fresh installations create named, disabled broker configurations and a disabled SparkplugB publish configuration.
+- Updated the SparkplugB dependencies and removed bundled logging libraries supplied by Ignition.
+
+### Previous Updates (v1.1.6)
 - ✅ Added server-authenticated TLS with system or uploaded CA trust
 - ✅ Replaced the simulated broker test with a real MQTT connection test
 - ✅ Added TLS certificate validation and actionable connection errors
